@@ -1,0 +1,2 @@
+midea-local>=15.0
+aiohttp>=3.9

@@ -68,10 +68,10 @@ if let radial = CGGradient(colorsSpace: colorSpace, colors: glowColors, location
     ctx.drawRadialGradient(
         radial,
         startCenter: CGPoint(x: size / 2, y: size * 0.46),
-        startRadius: 20,
+        startRadius: 0,
         endCenter: CGPoint(x: size / 2, y: size * 0.46),
         endRadius: 360,
-        options: []
+        options: [.drawsBeforeStartLocation]
     )
 }
 

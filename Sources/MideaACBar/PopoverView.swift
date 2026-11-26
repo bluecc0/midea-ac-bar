@@ -22,6 +22,14 @@ struct PopoverView: View {
         ZStack {
             backgroundGradient
 
+            ClimateParticlesView(
+                coldness: coldness,
+                warmth: warmth,
+                fanFactor: fanFactor,
+                active: isOn && vm.isConfigured && !vm.showLoginView
+            )
+            .allowsHitTesting(false)
+
             if vm.showLoginView || !vm.isConfigured {
                 loginView
                     .padding(20)
@@ -54,12 +62,35 @@ struct PopoverView: View {
             return Theme.offAccent
         }
         switch ACMode(rawValue: device.mode) {
-        case .heat: return Color(red: 1.0, green: 0.60, blue: 0.32)
         case .dry: return Color(red: 0.30, green: 0.80, blue: 0.90)
         case .fanOnly: return Color(red: 0.38, green: 0.87, blue: 0.74)
-        case .auto: return Color(red: 0.62, green: 0.58, blue: 1.0)
-        default: return Color(red: 0.38, green: 0.66, blue: 1.0)
+        default: return Climate.color(for: device.targetTemperature)
         }
+    }
+
+    /// Whether the temperature-driven atmosphere (snow / warmth) applies.
+    private var climateApplies: Bool {
+        guard isOn, let d = vm.selectedDevice else { return false }
+        let mode = ACMode(rawValue: d.mode)
+        return mode != .fanOnly && mode != .dry
+    }
+
+    private var coldness: Double {
+        guard climateApplies, let d = vm.selectedDevice else { return 0 }
+        return Climate.coldness(d.targetTemperature)
+    }
+
+    private var warmth: Double {
+        guard climateApplies, let d = vm.selectedDevice else { return 0 }
+        return Climate.warmth(d.targetTemperature)
+    }
+
+    private var fanFactor: Double {
+        guard let d = vm.selectedDevice else { return 1 }
+        if d.fanSpeed >= 95 { return 1.0 }
+        if d.fanSpeed >= 70 { return 1.45 }
+        if d.fanSpeed >= 50 { return 1.1 }
+        return 0.75
     }
 
     // MARK: - Atmospheric Background
@@ -74,14 +105,29 @@ struct PopoverView: View {
         )
         return ZStack {
             base
-            // Mode-colored glow behind the AC unit
+            // Glow behind the AC unit, tinted by target temperature
             RadialGradient(
-                colors: [accentColor.opacity(isOn ? 0.38 : 0.10), .clear],
-                center: UnitPoint(x: 0.5, y: 0.18),
+                colors: [accentColor.opacity(isOn ? 0.42 : 0.10), .clear],
+                center: UnitPoint(x: 0.5, y: 0.2),
                 startRadius: 10,
-                endRadius: 260
+                endRadius: 280
+            )
+            // Frosty top wash when it gets cold
+            LinearGradient(
+                colors: [Color(red: 0.62, green: 0.86, blue: 1.0).opacity(0.22 * coldness), .clear],
+                startPoint: .top,
+                endPoint: .center
+            )
+            // Warm ember haze rising from the bottom when it gets hot
+            RadialGradient(
+                colors: [Color(red: 1.0, green: 0.32, blue: 0.18).opacity(0.40 * warmth), .clear],
+                center: UnitPoint(x: 0.5, y: 1.05),
+                startRadius: 0,
+                endRadius: 320
             )
         }
+        .animation(.easeInOut(duration: 0.6), value: coldness)
+        .animation(.easeInOut(duration: 0.6), value: warmth)
         .ignoresSafeArea()
     }
 
@@ -385,6 +431,9 @@ struct PopoverView: View {
         if !device.online {
             label = "离线"
             color = .orange
+        } else if device.isConnecting {
+            label = "连接中"
+            color = Theme.textSecondary
         } else if device.power {
             label = (ACMode(rawValue: device.mode)?.label ?? "运行") + "中"
             color = accentColor
@@ -407,7 +456,12 @@ struct PopoverView: View {
                 Text(vm.formatTemp(device.targetTemperature))
                     .font(.system(size: 60, weight: .thin, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(isOn ? Theme.text : Theme.textTertiary)
+                    .foregroundStyle(
+                        isOn
+                        ? AnyShapeStyle(LinearGradient(colors: [Color.white, accentColor.opacity(0.95)], startPoint: .top, endPoint: .bottom))
+                        : AnyShapeStyle(Theme.textTertiary)
+                    )
+                    .shadow(color: isOn ? accentColor.opacity(0.35) : .clear, radius: 12)
                     .contentTransition(.numericText(value: device.targetTemperature))
                     .animation(.snappy, value: device.targetTemperature)
                 Text("°C")
@@ -833,7 +887,131 @@ struct ControlTile: View {
     }
 }
 
-// MARK: - Hero AC Unit + Animated Airflow
+// MARK: - Climate (temperature → color / intensity)
+enum Climate {
+    private static let stops: [(Double, (Double, Double, Double))] = [
+        (16, (0.62, 0.92, 1.00)),  // icy cyan
+        (19, (0.42, 0.74, 1.00)),  // crisp blue
+        (22, (0.40, 0.62, 1.00)),  // cool blue
+        (24, (0.62, 0.66, 0.98)),  // calm periwinkle
+        (26, (1.00, 0.70, 0.42)),  // warm amber
+        (28, (1.00, 0.48, 0.28)),  // orange
+        (30, (1.00, 0.28, 0.24))   // hot red
+    ]
+
+    static func color(for temp: Double) -> Color {
+        let t = min(max(temp, stops.first!.0), stops.last!.0)
+        for i in 0..<(stops.count - 1) {
+            let (t0, c0) = stops[i]
+            let (t1, c1) = stops[i + 1]
+            if t <= t1 {
+                let f = (t - t0) / (t1 - t0)
+                return Color(
+                    red: c0.0 + (c1.0 - c0.0) * f,
+                    green: c0.1 + (c1.1 - c0.1) * f,
+                    blue: c0.2 + (c1.2 - c0.2) * f
+                )
+            }
+        }
+        let c = stops.last!.1
+        return Color(red: c.0, green: c.1, blue: c.2)
+    }
+
+    /// 0 at ≥ 24°C, 1 at 16°C
+    static func coldness(_ temp: Double) -> Double {
+        min(max((24 - temp) / 8, 0), 1)
+    }
+
+    /// 0 at ≤ 25°C, 1 at 30°C
+    static func warmth(_ temp: Double) -> Double {
+        min(max((temp - 25) / 5, 0), 1)
+    }
+}
+
+/// Deterministic pseudo-random in [0, 1) so particles are stable across frames.
+@inline(__always)
+private func prand(_ i: Int, _ salt: Int) -> Double {
+    let x = sin(Double(i &* 127 &+ salt &* 311) * 12.9898) * 43758.5453
+    return x - floor(x)
+}
+
+// MARK: - Snow / Ember Particles
+struct ClimateParticlesView: View {
+    let coldness: Double
+    let warmth: Double
+    let fanFactor: Double
+    let active: Bool
+
+    var body: some View {
+        let running = active && (coldness > 0.01 || warmth > 0.01)
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !running)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            Canvas { ctx, size in
+                guard running else { return }
+                let w = size.width
+                let h = size.height
+
+                // ❄︎ Snowflakes drifting down — more, bigger and faster as it gets colder
+                let snowCount = Int((coldness * 38).rounded())
+                for i in 0..<snowCount {
+                    let speed = (0.045 + prand(i, 2) * 0.06) * (0.7 + coldness * 0.7) * fanFactor
+                    let frac = (t * speed + prand(i, 3)).truncatingRemainder(dividingBy: 1.0)
+                    let y = frac * (h + 30) - 15
+                    let x = prand(i, 1) * w + sin(t * (0.5 + prand(i, 4)) + prand(i, 5) * 6.28) * (8 + 6 * prand(i, 9))
+                    let sizeTag = prand(i, 6) < 0.5 ? 0 : (prand(i, 6) < 0.85 ? 1 : 2)
+                    let fadeIn = min(1, frac * 6)
+                    let fadeOut = 1 - frac * 0.6
+                    let alpha = (0.35 + 0.55 * prand(i, 7)) * fadeIn * fadeOut * (0.55 + 0.45 * coldness)
+                    guard let sym = ctx.resolveSymbol(id: sizeTag) else { continue }
+                    var c = ctx
+                    c.opacity = alpha
+                    c.translateBy(x: x, y: y)
+                    c.rotate(by: .radians(t * (0.4 + prand(i, 8)) + prand(i, 5) * 6.28))
+                    c.draw(sym, at: .zero)
+                }
+
+                // ✦ Warm embers rising — more and redder as it gets hotter
+                let emberCount = Int((warmth * 34).rounded())
+                for i in 0..<emberCount {
+                    let j = i + 1000
+                    let speed = (0.06 + prand(j, 2) * 0.07) * (0.7 + warmth * 0.6)
+                    let frac = (t * speed + prand(j, 3)).truncatingRemainder(dividingBy: 1.0)
+                    let y = h + 10 - frac * (h * 0.85)
+                    let x = prand(j, 1) * w + sin(t * (1.2 + prand(j, 4)) + prand(j, 5) * 6.28) * 6
+                    let r = 0.9 + prand(j, 6) * 1.9
+                    let flicker = 0.7 + 0.3 * sin(t * (6 + prand(j, 8) * 6) + prand(j, 9) * 10)
+                    let alpha = sin(frac * .pi) * (0.45 + 0.5 * warmth) * flicker
+                    let color = Color(red: 1.0, green: 0.30 + 0.45 * prand(j, 7) * (1 - warmth * 0.5), blue: 0.18)
+                    ctx.fill(
+                        Path(ellipseIn: CGRect(x: x - r * 3.2, y: y - r * 3.2, width: r * 6.4, height: r * 6.4)),
+                        with: .color(color.opacity(alpha * 0.16))
+                    )
+                    ctx.fill(
+                        Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)),
+                        with: .color(color.opacity(alpha))
+                    )
+                }
+            } symbols: {
+                Image(systemName: "snowflake")
+                    .font(.system(size: 7, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.85, green: 0.95, blue: 1.0))
+                    .tag(0)
+                Image(systemName: "snowflake")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color(red: 0.85, green: 0.95, blue: 1.0))
+                    .tag(1)
+                Image(systemName: "snowflake")
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(Color.white)
+                    .tag(2)
+            }
+        }
+        .opacity(running ? 1 : 0)
+        .animation(.easeInOut(duration: 0.6), value: running)
+    }
+}
+
+// MARK: - Hero AC Unit + Flowing Airflow
 struct ACUnitHeroView: View {
     let isOn: Bool
     let temperatureText: String
@@ -843,103 +1021,128 @@ struct ACUnitHeroView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.white, Color(red: 0.86, green: 0.89, blue: 0.95)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .frame(width: 150, height: 40)
-                    .shadow(color: .black.opacity(0.45), radius: 12, y: 8)
-                    .overlay(
-                        // top highlight
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
-                            .stroke(Color.white.opacity(0.9), lineWidth: 0.8)
-                            .frame(width: 150, height: 40)
-                    )
-                    .overlay(alignment: .topTrailing) {
-                        HStack(spacing: 3) {
-                            Text(isOn ? temperatureText : "")
-                                .font(.system(size: 9, weight: .bold, design: .rounded))
-                                .foregroundStyle(accent)
-                            Circle()
-                                .fill(isOn ? accent : Color.gray.opacity(0.35))
-                                .frame(width: 4, height: 4)
-                                .shadow(color: isOn ? accent : .clear, radius: 2)
-                        }
-                        .padding(.trailing, 12)
-                        .padding(.top, 7)
-                    }
-                    .overlay(alignment: .bottom) {
-                        Capsule()
-                            .fill(Color(red: 0.32, green: 0.36, blue: 0.46).opacity(isOn ? 0.75 : 0.4))
-                            .frame(width: 126, height: isOn ? 6 : 3)
-                            .padding(.bottom, 6)
-                            .animation(.easeInOut(duration: 0.5), value: isOn)
-                    }
-            }
-            .zIndex(1)
+            unitBody
+                .zIndex(1)
 
             TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isOn)) { timeline in
                 let t = timeline.date.timeIntervalSinceReferenceDate
-                let speedFactor = fanSpeed >= 75 ? 1.4 : (fanSpeed <= 45 ? 0.7 : 1.0)
-                let phase = (t * speedFactor * 0.8).truncatingRemainder(dividingBy: 1.0)
-                let sway = swing ? sin(t * 0.9) * 10 : 0
+                let speed: Double = fanSpeed >= 95 ? 1.0 : (fanSpeed >= 70 ? 1.5 : (fanSpeed >= 50 ? 1.1 : 0.7))
+                let sway = swing ? sin(t * 0.8) * 16 : 0
 
                 Canvas { ctx, size in
                     guard isOn else { return }
                     let w = size.width
                     let h = size.height
-                    let streamCount = 9
-                    let topSpan: CGFloat = 112
-                    let bottomSpan: CGFloat = w * 0.82
-                    let topStart = (w - topSpan) / 2
-                    let bottomStart = (w - bottomSpan) / 2 + sway
+                    let ventWidth: CGFloat = 118
+                    let topStart = (w - ventWidth) / 2
+                    let spread = w * 0.86
+                    let bottomStart = (w - spread) / 2 + sway
 
-                    for i in 0..<streamCount {
-                        let frac = CGFloat(i) / CGFloat(streamCount - 1)
-                        let x0 = topStart + frac * topSpan
-                        let x1 = bottomStart + frac * bottomSpan
-                        let endY = h * 0.92
-                        var path = Path()
-                        path.move(to: CGPoint(x: x0, y: 0))
-                        path.addCurve(
-                            to: CGPoint(x: x1, y: endY),
-                            control1: CGPoint(x: x0, y: h * 0.35),
-                            control2: CGPoint(x: x1, y: h * 0.55)
+                    // Soft air cone
+                    var cone = Path()
+                    cone.move(to: CGPoint(x: topStart, y: 0))
+                    cone.addLine(to: CGPoint(x: topStart + ventWidth, y: 0))
+                    cone.addLine(to: CGPoint(x: bottomStart + spread, y: h))
+                    cone.addLine(to: CGPoint(x: bottomStart, y: h))
+                    cone.closeSubpath()
+                    ctx.fill(
+                        cone,
+                        with: .linearGradient(
+                            Gradient(colors: [accent.opacity(0.26), accent.opacity(0.0)]),
+                            startPoint: CGPoint(x: w / 2, y: 0),
+                            endPoint: CGPoint(x: w / 2, y: h)
                         )
+                    )
 
-                        // Soft base stream fading downward
+                    // Flowing air ribbons with travelling dashes
+                    let ribbons = 11
+                    for i in 0..<ribbons {
+                        let f = CGFloat(i) / CGFloat(ribbons - 1)
+                        let x0 = topStart + 6 + f * (ventWidth - 12)
+                        let x1 = bottomStart + f * spread
+                        let wobble = CGFloat(sin(t * 1.3 + Double(i) * 0.9)) * 5
+                        var path = Path()
+                        path.move(to: CGPoint(x: x0, y: 2))
+                        path.addCurve(
+                            to: CGPoint(x: x1 + wobble * 0.6, y: h),
+                            control1: CGPoint(x: x0 + wobble, y: h * 0.38),
+                            control2: CGPoint(x: x1 - wobble, y: h * 0.62)
+                        )
+                        let shading = GraphicsContext.Shading.linearGradient(
+                            Gradient(colors: [Color.white.opacity(0.85), accent.opacity(0.75), accent.opacity(0.0)]),
+                            startPoint: CGPoint(x: w / 2, y: 0),
+                            endPoint: CGPoint(x: w / 2, y: h)
+                        )
+                        // faint continuous stream
+                        ctx.stroke(path, with: .linearGradient(
+                            Gradient(colors: [accent.opacity(0.28), accent.opacity(0.0)]),
+                            startPoint: CGPoint(x: w / 2, y: 0),
+                            endPoint: CGPoint(x: w / 2, y: h)
+                        ), style: StrokeStyle(lineWidth: 0.9, lineCap: .round))
+                        // moving dashes = air particles in motion
+                        let dashLen = 5.0 + Double(i % 3) * 2
                         ctx.stroke(
                             path,
-                            with: .linearGradient(
-                                Gradient(colors: [accent.opacity(0.35), accent.opacity(0.0)]),
-                                startPoint: CGPoint(x: w / 2, y: 0),
-                                endPoint: CGPoint(x: w / 2, y: endY)
-                            ),
-                            style: StrokeStyle(lineWidth: 1.1, lineCap: .round)
-                        )
-
-                        // Travelling pulse
-                        let localPhase = (phase + Double(i % 4) * 0.27).truncatingRemainder(dividingBy: 1.0)
-                        let segStart = max(0, localPhase - 0.18)
-                        let segEnd = min(1, localPhase)
-                        if segEnd > segStart {
-                            let fade = 1.0 - localPhase
-                            ctx.stroke(
-                                path.trimmedPath(from: segStart, to: segEnd),
-                                with: .color(Color.white.opacity(0.75 * fade)),
-                                style: StrokeStyle(lineWidth: 1.5, lineCap: .round)
+                            with: shading,
+                            style: StrokeStyle(
+                                lineWidth: 1.6,
+                                lineCap: .round,
+                                dash: [dashLen, 13 + Double(i % 4) * 3],
+                                dashPhase: CGFloat(-t * 46 * speed) + CGFloat(i) * 9
                             )
-                        }
+                        )
                     }
                 }
             }
-            .frame(height: 70)
+            .frame(height: 72)
             .opacity(isOn ? 1 : 0)
+            .animation(.easeInOut(duration: 0.5), value: isOn)
+        }
+    }
+
+    private var unitBody: some View {
+        ZStack {
+            // vent glow
+            Capsule()
+                .fill(accent.opacity(isOn ? 0.55 : 0))
+                .frame(width: 130, height: 10)
+                .blur(radius: 10)
+                .offset(y: 20)
+
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color.white, Color(red: 0.86, green: 0.89, blue: 0.95)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .frame(width: 150, height: 40)
+                .shadow(color: .black.opacity(0.45), radius: 12, y: 8)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .stroke(Color.white.opacity(0.9), lineWidth: 0.8)
+                )
+                .overlay(alignment: .topTrailing) {
+                    HStack(spacing: 3) {
+                        Text(isOn ? temperatureText : "")
+                            .font(.system(size: 9, weight: .bold, design: .rounded))
+                            .foregroundStyle(accent)
+                        Circle()
+                            .fill(isOn ? accent : Color.gray.opacity(0.35))
+                            .frame(width: 4, height: 4)
+                            .shadow(color: isOn ? accent : .clear, radius: 2)
+                    }
+                    .padding(.trailing, 12)
+                    .padding(.top, 7)
+                }
+                .overlay(alignment: .bottom) {
+                    Capsule()
+                        .fill(Color(red: 0.32, green: 0.36, blue: 0.46).opacity(isOn ? 0.75 : 0.4))
+                        .frame(width: 126, height: isOn ? 6 : 3)
+                        .padding(.bottom, 6)
+                        .animation(.easeInOut(duration: 0.5), value: isOn)
+                }
         }
     }
 }

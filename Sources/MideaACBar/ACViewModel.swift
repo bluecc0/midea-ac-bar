@@ -15,9 +15,13 @@ final class ACViewModel: ObservableObject {
     @Published var activePicker: String? = nil
 
     private let bridge = BridgeClient()
-    private var pollTask: Task<Void, Never>?
     private var tempDebounceTask: Task<Void, Never>?
     private var lastControlTask: Task<Void, Never>?
+    private var errorClearTask: Task<Void, Never>?
+    /// Device id -> time of last local (optimistic) edit. Pushed status for that
+    /// device is ignored briefly so the UI does not jump back while the AC applies it.
+    private var localEditAt: [Int64: Date] = [:]
+    private var hasLoadedOnce = false
 
     var selectedDevice: ACDevice? {
         if let id = selectedDeviceID, let found = devices.first(where: { $0.id == id }) {
@@ -43,32 +47,61 @@ final class ACViewModel: ObservableObject {
         case .heat: return "flame.fill"
         case .dry: return "drop.fill"
         case .fanOnly: return "wind"
-        default: return "snowflake"
+        default: return first.targetTemperature >= 27 ? "sun.max.fill" : "snowflake"
         }
     }
 
     init() {
-        Task {
-            await refresh()
+        bridge.onEvent = { [weak self] event in
+            self?.apply(event: event)
         }
-        startPolling()
+        bridge.start()
+        Task { await refresh() }
     }
 
     deinit {
-        pollTask?.cancel()
         tempDebounceTask?.cancel()
     }
 
-    func startPolling() {
-        pollTask?.cancel()
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(60))
-                guard !Task.isCancelled else { break }
-                await self?.refresh(silent: true)
+    // MARK: - Pushed status
+
+    private func apply(event: DevicesEvent) {
+        guard event.event == "devices", let incoming = event.data else { return }
+        let configured = event.configured ?? !incoming.isEmpty
+        isConfigured = configured
+        if !configured {
+            if hasLoadedOnce { showLoginView = true }
+            devices = []
+            return
+        }
+        hasLoadedOnce = true
+        merge(incoming)
+    }
+
+    private func merge(_ incoming: [ACDevice]) {
+        let now = Date()
+        var result: [ACDevice] = []
+        for var dev in incoming {
+            if let editedAt = localEditAt[dev.id], now.timeIntervalSince(editedAt) < 2.5,
+               let local = devices.first(where: { $0.id == dev.id }) {
+                // Keep user-controlled fields; still accept sensor/online data.
+                dev.power = local.power
+                dev.targetTemperature = local.targetTemperature
+                dev.mode = local.mode
+                dev.fanSpeed = local.fanSpeed
+                dev.eco = local.eco
+                dev.sleep = local.sleep
+                dev.swing = local.swing
             }
+            result.append(dev)
+        }
+        devices = result
+        if selectedDeviceID == nil || !devices.contains(where: { $0.id == selectedDeviceID }) {
+            selectedDeviceID = devices.first?.id
         }
     }
+
+    // MARK: - Requests
 
     func refresh(silent: Bool = false) async {
         if !silent {
@@ -77,21 +110,18 @@ final class ACViewModel: ObservableObject {
         }
         do {
             let result = try await bridge.fetchStatus()
+            hasLoadedOnce = true
             isConfigured = result.configured
-            devices = result.devices
             if !result.configured {
+                devices = []
                 showLoginView = true
-            } else if selectedDeviceID == nil || !devices.contains(where: { $0.id == selectedDeviceID }) {
-                selectedDeviceID = devices.first?.id
+            } else {
+                merge(result.devices)
             }
         } catch {
-            if !silent {
-                errorMessage = error.localizedDescription
-            }
+            if !silent { showError(error.localizedDescription) }
         }
-        if !silent {
-            isLoading = false
-        }
+        if !silent { isLoading = false }
     }
 
     func rescan() async {
@@ -100,12 +130,9 @@ final class ACViewModel: ObservableObject {
         do {
             let result = try await bridge.rescan()
             isConfigured = result.configured
-            devices = result.devices
-            if selectedDeviceID == nil {
-                selectedDeviceID = devices.first?.id
-            }
+            merge(result.devices)
         } catch {
-            errorMessage = error.localizedDescription
+            showError(error.localizedDescription)
         }
         isLoading = false
     }
@@ -119,7 +146,7 @@ final class ACViewModel: ObservableObject {
         errorMessage = nil
         do {
             let found = try await bridge.authenticate(account: account, password: password)
-            devices = found
+            merge(found)
             isConfigured = !found.isEmpty
             selectedDeviceID = found.first?.id
             loginPassword = ""
@@ -129,6 +156,8 @@ final class ACViewModel: ObservableObject {
         }
         isLoading = false
     }
+
+    // MARK: - Controls (optimistic UI, instant send)
 
     func togglePower(for device: ACDevice) {
         let newPower = !device.power
@@ -143,13 +172,15 @@ final class ACViewModel: ObservableObject {
     func setTemperature(for device: ACDevice, value: Double) {
         let clamped = min(max(value, device.minTemperature), device.maxTemperature)
         let rounded = clamped.rounded()
+        guard rounded != device.targetTemperature || !device.power else { return }
         updateLocal(device.id) {
             $0.targetTemperature = rounded
             $0.power = true
         }
         tempDebounceTask?.cancel()
         tempDebounceTask = Task {
-            try? await Task.sleep(for: .milliseconds(320))
+            // Short debounce: coalesces slider drags / rapid +/- taps into one packet.
+            try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled else { return }
             self.enqueueControl(deviceID: device.id, power: true, temp: rounded)
         }
@@ -164,9 +195,7 @@ final class ACViewModel: ObservableObject {
     }
 
     func setFan(for device: ACDevice, fan: ACFanSpeed) {
-        updateLocal(device.id) {
-            $0.fanSpeed = fan.rawValue
-        }
+        updateLocal(device.id) { $0.fanSpeed = fan.rawValue }
         enqueueControl(deviceID: device.id, fan: fan)
     }
 
@@ -198,58 +227,61 @@ final class ACViewModel: ObservableObject {
         sleep: Bool? = nil,
         swing: Bool? = nil
     ) {
+        localEditAt[deviceID] = Date()
         let previous = lastControlTask
         lastControlTask = Task { @MainActor in
             await previous?.value
             await sendControl(
-                deviceID: deviceID,
-                power: power,
-                temp: temp,
-                mode: mode,
-                fan: fan,
-                eco: eco,
-                sleep: sleep,
-                swing: swing
+                deviceID: deviceID, power: power, temp: temp, mode: mode,
+                fan: fan, eco: eco, sleep: sleep, swing: swing
             )
         }
     }
 
     private func sendControl(
         deviceID: Int64,
-        power: Bool? = nil,
-        temp: Double? = nil,
-        mode: ACMode? = nil,
-        fan: ACFanSpeed? = nil,
-        eco: Bool? = nil,
-        sleep: Bool? = nil,
-        swing: Bool? = nil
+        power: Bool?,
+        temp: Double?,
+        mode: ACMode?,
+        fan: ACFanSpeed?,
+        eco: Bool?,
+        sleep: Bool?,
+        swing: Bool?
     ) async {
         isSending = true
-        errorMessage = nil
+        let startedAt = Date()
         do {
             let updated = try await bridge.control(
-                deviceID: deviceID,
-                power: power,
-                temp: temp,
-                mode: mode,
-                fan: fan,
-                eco: eco,
-                sleep: sleep,
-                swing: swing
+                deviceID: deviceID, power: power, temp: temp, mode: mode,
+                fan: fan, eco: eco, sleep: sleep, swing: swing
             )
-            if let idx = devices.firstIndex(where: { $0.id == updated.id }) {
+            let editedDuringFlight = (localEditAt[deviceID] ?? .distantPast) > startedAt
+            if !editedDuringFlight, let idx = devices.firstIndex(where: { $0.id == updated.id }) {
                 devices[idx] = updated
             }
+            localEditAt[deviceID] = max(localEditAt[deviceID] ?? .distantPast, Date())
         } catch {
-            errorMessage = error.localizedDescription
+            localEditAt[deviceID] = nil
+            showError(error.localizedDescription)
             await refresh(silent: true)
         }
         isSending = false
     }
 
     private func updateLocal(_ id: Int64, _ mutate: (inout ACDevice) -> Void) {
+        localEditAt[id] = Date()
         if let idx = devices.firstIndex(where: { $0.id == id }) {
             mutate(&devices[idx])
+        }
+    }
+
+    private func showError(_ text: String) {
+        errorMessage = text
+        errorClearTask?.cancel()
+        errorClearTask = Task {
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            if self.errorMessage == text { self.errorMessage = nil }
         }
     }
 

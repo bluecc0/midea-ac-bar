@@ -450,6 +450,7 @@ def main() -> None:
 
     sub.add_parser("status")
     sub.add_parser("rescan")
+    sub.add_parser("serve")
 
     p_ctrl = sub.add_parser("control")
     p_ctrl.add_argument("--id", type=int, required=True)
@@ -462,6 +463,13 @@ def main() -> None:
     p_ctrl.add_argument("--swing", choices=["on", "off"])
 
     args = parser.parse_args()
+
+    if args.command == "serve":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import bridge_daemon
+
+        bridge_daemon.main()
+        return
 
     try:
         if args.command == "auth":

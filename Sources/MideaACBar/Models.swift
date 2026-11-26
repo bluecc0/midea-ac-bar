@@ -15,6 +15,9 @@ struct ACDevice: Identifiable, Codable, Equatable {
     var eco: Bool
     var sleep: Bool
     var swing: Bool
+    var connecting: Bool?
+
+    var isConnecting: Bool { connecting ?? false }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -31,6 +34,7 @@ struct ACDevice: Identifiable, Codable, Equatable {
         case eco
         case sleep
         case swing
+        case connecting
     }
 }
 
